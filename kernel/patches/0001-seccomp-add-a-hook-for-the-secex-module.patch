@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yunsen Lei <lei@yunsen.dev>
+Date: Fri, 27 Nov 2026 16:10:36 -0500
+Subject: [PATCH] seccomp: add a hook for the secex module
+
+Add CONFIG_SECEX: a small per-task state in struct seccomp and an ops
+table that a module registers, so that each syscall of a tagged task
+is checked against the task's current syscall profile.
+
+- struct secex_task (the set pointer, the current profile id and a
+  stack of 16 ids) sits inline in struct seccomp, so fork copies it by
+  value and nothing is allocated per task.
+- __secure_computing() calls the module's check once any seccomp
+  filter has allowed the syscall, and carries out the action the check
+  returns: allow, log, errno or kill. The syscall is read again for
+  the check because a tracer may have changed it, and the uretprobe
+  syscall always passes, as it does for seccomp filters.
+- The check also says whether it wants the syscall logged, and
+  seccomp_log() takes that as it takes a filter's
+  SECCOMP_FILTER_FLAG_LOG: it decides for the errno action. The module
+  can so log a refused syscall once and not on every repeat.
+- A tagged task has SYSCALL_WORK_SECCOMP set without a seccomp mode.
+  That case now runs the check and no longer reaches BUG().
+- copy_seccomp() and seccomp_filter_release() tell the module when a
+  tagged task forks or exits.
+
+An untagged task pays one NULL test on fork and on exit, and one per
+syscall only if it already uses seccomp.
+---
+ arch/Kconfig                  |  15 +++
+ include/linux/seccomp_types.h |  28 ++++++
+ include/linux/secex.h         |  67 ++++++++++++++
+ kernel/fork.c                 |   4 +
+ kernel/seccomp.c              | 167 +++++++++++++++++++++++++++++++++-
+ 5 files changed, 279 insertions(+), 2 deletions(-)
+ create mode 100644 include/linux/secex.h
+
+diff --git a/arch/Kconfig b/arch/Kconfig
+index cdb220f6c..c4e9e382e 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -630,6 +630,21 @@ config SECCOMP_CACHE_DEBUG
+ 
+ 	  If unsure, say N.
+ 
++config SECEX
++	bool "Contextual syscall filtering hook for the secex module"
++	depends on SECCOMP_FILTER && X86_64
++	select UPROBES
++	help
++	  Adds a small per-task state to struct seccomp and lets a module
++	  register a syscall check that runs after any seccomp filter. The
++	  secex module uses it to move a task between frozen syscall
++	  profiles as the application reports context changes through
++	  uprobes, and to check every syscall against the current profile.
++
++	  Without the module loaded this costs nothing on the syscall path.
++
++	  If unsure, say N.
++
+ config HAVE_ARCH_STACKLEAK
+ 	bool
+ 	help
+diff --git a/include/linux/seccomp_types.h b/include/linux/seccomp_types.h
+index cf0a03550..b38392adb 100644
+--- a/include/linux/seccomp_types.h
++++ b/include/linux/seccomp_types.h
+@@ -7,6 +7,30 @@
+ #ifdef CONFIG_SECCOMP
+ 
+ struct seccomp_filter;
++
++#ifdef CONFIG_SECEX
++#define SECEX_STACK_MAX	16
++
++/**
++ * struct secex_task - per-task state of the contextual syscall filter
++ *
++ * @set:   profile set the task is bound to, owned by the secex module.
++ *         NULL while the task is not tagged.
++ * @cur:   id of the profile that the task's syscalls are checked against.
++ * @depth: number of used entries in @stack.
++ * @stack: profiles to return to as the scopes entered so far exit.
++ *
++ * Only the task itself changes this state, and fork copies it by value, so
++ * it needs no lock and no allocation.
++ */
++struct secex_task {
++	void *set;
++	u16 cur;
++	u16 depth;
++	u16 stack[SECEX_STACK_MAX];
++};
++#endif
++
+ /**
+  * struct seccomp - the state of a seccomp'ed process
+  *
+@@ -18,11 +42,15 @@ struct seccomp_filter;
+  *
+  *          @filter must only be accessed from the context of current as there
+  *          is no read locking.
++ * @secex: state of the contextual syscall filter, see struct secex_task.
+  */
+ struct seccomp {
+ 	int mode;
+ 	atomic_t filter_count;
+ 	struct seccomp_filter *filter;
++#ifdef CONFIG_SECEX
++	struct secex_task secex;
++#endif
+ };
+ 
+ #else
+diff --git a/include/linux/secex.h b/include/linux/secex.h
+new file mode 100644
+index 000000000..23d642650
+--- /dev/null
++++ b/include/linux/secex.h
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_SECEX_H
++#define _LINUX_SECEX_H
++
++#include <linux/sched.h>
++#include <linux/seccomp.h>
++
++#ifdef CONFIG_SECEX
++
++/**
++ * struct secex_ops - contextual syscall filter, provided by a module
++ *
++ * The seccomp core calls these only for tagged tasks, that is tasks whose
++ * seccomp.secex.set is not NULL. A tagged task must hold a reference on the
++ * module that registered the ops, from the moment it is tagged or forked
++ * until @release.
++ *
++ * @check:   decide on the syscall current is entering, after any seccomp
++ *           filter has allowed it. Returns SECCOMP_RET_ALLOW,
++ *           SECCOMP_RET_LOG, SECCOMP_RET_ERRNO with an errno, or
++ *           SECCOMP_RET_KILL_PROCESS; the core carries the action out.
++ *           *@log is true on entry; the check clears it when it does not
++ *           want this syscall logged. That decides for SECCOMP_RET_ERRNO
++ *           only, as a filter's SECCOMP_FILTER_FLAG_LOG does: the log and
++ *           kill actions are logged either way.
++ *           Called under rcu_read_lock().
++ * @fork:    @child was given a copy of its tagged parent's state. Called
++ *           with the parent's siglock held: no sleeping, no allocation.
++ * @release: tagged @tsk is exiting. Called under rcu_read_lock().
++ */
++struct secex_ops {
++	u32 (*check)(const struct seccomp_data *sd, bool *log);
++	void (*fork)(struct task_struct *child);
++	void (*release)(struct task_struct *tsk);
++};
++
++int secex_register_ops(const struct secex_ops *ops);
++void secex_unregister_ops(const struct secex_ops *ops);
++
++void secex_task_fork(struct task_struct *child);
++
++/**
++ * secex_tag_current - bind current to a profile set
++ * @set:     the module's profile set, not NULL
++ * @profile: id of the profile to start in
++ *
++ * From the next syscall on, every syscall current enters goes through
++ * secex_ops.check. The task stays tagged until it exits, and so do the
++ * tasks it forks.
++ */
++static inline void secex_tag_current(void *set, u16 profile)
++{
++	struct secex_task *st = &current->seccomp.secex;
++
++	st->cur = profile;
++	st->depth = 0;
++	st->set = set;
++	set_task_syscall_work(current, SECCOMP);
++}
++
++#else
++
++static inline void secex_task_fork(struct task_struct *child) { }
++
++#endif /* CONFIG_SECEX */
++
++#endif /* _LINUX_SECEX_H */
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 1f1bb6e34..a5da34f52 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -53,6 +53,7 @@
+ #include <linux/security.h>
+ #include <linux/hugetlb.h>
+ #include <linux/seccomp.h>
++#include <linux/secex.h>
+ #include <linux/swap.h>
+ #include <linux/syscalls.h>
+ #include <linux/syscall_user_dispatch.h>
+@@ -1959,6 +1960,9 @@ static void copy_seccomp(struct task_struct *p)
+ 	 */
+ 	if (p->seccomp.mode != SECCOMP_MODE_DISABLED)
+ 		set_task_syscall_work(p, SECCOMP);
++
++	/* A tagged parent's secex state came along with the copy above. */
++	secex_task_fork(p);
+ #endif
+ }
+ 
+diff --git a/kernel/seccomp.c b/kernel/seccomp.c
+index 090c949cc..188fdb1b0 100644
+--- a/kernel/seccomp.c
++++ b/kernel/seccomp.c
+@@ -25,6 +25,7 @@
+ #include <linux/sched.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/seccomp.h>
++#include <linux/secex.h>
+ #include <linux/slab.h>
+ #include <linux/syscalls.h>
+ #include <linux/sysctl.h>
+@@ -558,6 +559,85 @@ static void __seccomp_filter_release(struct seccomp_filter *orig)
+ 	__put_seccomp_filter(orig);
+ }
+ 
++#ifdef CONFIG_SECEX
++/*
++ * secex: contextual syscall filtering by a module, see <linux/secex.h>.
++ *
++ * A tagged task carries its state in current->seccomp.secex and has
++ * SYSCALL_WORK_SECCOMP set, also in SECCOMP_MODE_DISABLED, so that
++ * __secure_computing() runs secex_check_syscall() for it.
++ */
++static const struct secex_ops __rcu *secex_ops;
++static DEFINE_MUTEX(secex_ops_mutex);
++
++int secex_register_ops(const struct secex_ops *ops)
++{
++	int ret = -EBUSY;
++
++	if (!ops || !ops->check || !ops->fork || !ops->release)
++		return -EINVAL;
++
++	mutex_lock(&secex_ops_mutex);
++	if (!rcu_access_pointer(secex_ops)) {
++		rcu_assign_pointer(secex_ops, ops);
++		ret = 0;
++	}
++	mutex_unlock(&secex_ops_mutex);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(secex_register_ops);
++
++/* Tagged tasks pin the module, so none is left when it unregisters. */
++void secex_unregister_ops(const struct secex_ops *ops)
++{
++	mutex_lock(&secex_ops_mutex);
++	if (rcu_access_pointer(secex_ops) == ops)
++		RCU_INIT_POINTER(secex_ops, NULL);
++	mutex_unlock(&secex_ops_mutex);
++
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(secex_unregister_ops);
++
++/* Called by copy_seccomp() with the parent's siglock held. */
++void secex_task_fork(struct task_struct *child)
++{
++	const struct secex_ops *ops;
++
++	if (likely(!child->seccomp.secex.set))
++		return;
++
++	rcu_read_lock();
++	ops = rcu_dereference(secex_ops);
++	if (WARN_ON_ONCE(!ops)) {
++		child->seccomp.secex.set = NULL;
++	} else {
++		ops->fork(child);
++		set_task_syscall_work(child, SECCOMP);
++	}
++	rcu_read_unlock();
++}
++
++static void secex_task_release(struct task_struct *tsk)
++{
++	const struct secex_ops *ops;
++
++	if (likely(!tsk->seccomp.secex.set))
++		return;
++
++	rcu_read_lock();
++	ops = rcu_dereference(secex_ops);
++	if (!WARN_ON_ONCE(!ops))
++		ops->release(tsk);
++	rcu_read_unlock();
++
++	tsk->seccomp.secex.set = NULL;
++}
++#else
++static inline void secex_task_release(struct task_struct *tsk) { }
++#endif /* CONFIG_SECEX */
++
+ /**
+  * seccomp_filter_release - Detach the task from its filter tree,
+  *			    drop its reference count, and notify
+@@ -576,6 +656,8 @@ void seccomp_filter_release(struct task_struct *tsk)
+ 	if (WARN_ON((tsk->flags & PF_EXITING) == 0))
+ 		return;
+ 
++	secex_task_release(tsk);
++
+ 	spin_lock_irq(&tsk->sighand->siglock);
+ 	orig = tsk->seccomp.filter;
+ 	/* Detach task from its filter tree. */
+@@ -1375,10 +1457,81 @@ static int __seccomp_filter(int this_syscall, const struct seccomp_data *sd,
+ }
+ #endif
+ 
++#ifdef CONFIG_SECEX
++/*
++ * Runs for a tagged task once its seccomp filters, if any, have allowed the
++ * syscall. The module's check picks the action; this carries it out the way
++ * __seccomp_filter() does, with the check's wish to log in the place of the
++ * filter's SECCOMP_FILTER_FLAG_LOG. Returns 0 to run the syscall and -1 to
++ * skip it.
++ */
++static int secex_check_syscall(void)
++{
++	const struct secex_ops *ops;
++	struct seccomp_data sd;
++	u32 action = SECCOMP_RET_KILL_PROCESS;
++	bool log = true;
++	int data;
++
++	if (likely(!current->seccomp.secex.set))
++		return 0;
++
++	/* A tracer may have changed the syscall since entry: read it again. */
++	populate_seccomp_data(&sd);
++
++	/* The tracer cancelled it, nothing will run. */
++	if (sd.nr < 0)
++		return 0;
++
++	/* As for seccomp filters, the uprobe trampolines always pass. */
++	if (seccomp_uprobe_exception(&sd))
++		return 0;
++
++	rcu_read_lock();
++	ops = rcu_dereference(secex_ops);
++	if (!WARN_ON_ONCE(!ops))
++		action = ops->check(&sd, &log);
++	rcu_read_unlock();
++
++	data = action & SECCOMP_RET_DATA;
++	action &= SECCOMP_RET_ACTION_FULL;
++
++	switch (action) {
++	case SECCOMP_RET_ALLOW:
++		return 0;
++
++	case SECCOMP_RET_LOG:
++		seccomp_log(sd.nr, 0, action, log);
++		return 0;
++
++	case SECCOMP_RET_ERRNO:
++		/* Set low-order bits as an errno, capped at MAX_ERRNO. */
++		if (data > MAX_ERRNO)
++			data = MAX_ERRNO;
++		syscall_set_return_value(current, current_pt_regs(), -data, 0);
++		seccomp_log(sd.nr, 0, action, log);
++		return -1;
++
++	case SECCOMP_RET_KILL_PROCESS:
++	default:
++		current->seccomp.mode = SECCOMP_MODE_DEAD;
++		seccomp_log(sd.nr, SIGSYS, SECCOMP_RET_KILL_PROCESS, log);
++		/* Show the original registers in the dump. */
++		syscall_rollback(current, current_pt_regs());
++		/* Trigger a coredump with SIGSYS */
++		force_sig_seccomp(sd.nr, data, true);
++		return -1;
++	}
++}
++#else
++static inline int secex_check_syscall(void) { return 0; }
++#endif /* CONFIG_SECEX */
++
+ int __secure_computing(const struct seccomp_data *sd)
+ {
+ 	int mode = current->seccomp.mode;
+ 	int this_syscall;
++	int ret;
+ 
+ 	if (IS_ENABLED(CONFIG_CHECKPOINT_RESTORE) &&
+ 	    unlikely(current->ptrace & PT_SUSPEND_SECCOMP))
+@@ -1390,17 +1543,27 @@ int __secure_computing(const struct seccomp_data *sd)
+ 	switch (mode) {
+ 	case SECCOMP_MODE_STRICT:
+ 		__secure_computing_strict(this_syscall);  /* may call do_exit */
+-		return 0;
++		break;
+ 	case SECCOMP_MODE_FILTER:
+-		return __seccomp_filter(this_syscall, sd, false);
++		ret = __seccomp_filter(this_syscall, sd, false);
++		if (ret)
++			return ret;
++		break;
+ 	/* Surviving SECCOMP_RET_KILL_* must be proactively impossible. */
+ 	case SECCOMP_MODE_DEAD:
+ 		WARN_ON_ONCE(1);
+ 		do_exit(SIGKILL);
+ 		return -1;
++	case SECCOMP_MODE_DISABLED:
++		/* Only a task tagged by secex gets here without a mode. */
++		if (IS_ENABLED(CONFIG_SECEX))
++			break;
++		fallthrough;
+ 	default:
+ 		BUG();
+ 	}
++
++	return secex_check_syscall();
+ }
+ #endif /* CONFIG_HAVE_ARCH_SECCOMP_FILTER */
+ 
