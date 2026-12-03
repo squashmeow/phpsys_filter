@@ -72,6 +72,7 @@ new policy and start php-fpm.
 
 The user-space code, `loader/` and `php_secex/`, is MIT: see `LICENSE`. The
 kernel side, `kernel/patches/` and `kernel/module/`, is GPL-2.0, as kernel
-code is. The header they share with user space, `kernel/uapi/secex_uapi.h`,
-is GPL-2.0 WITH Linux-syscall-note, so that a program under another licence
-may include it. Every source file says which in its SPDX line.
+code is: see `kernel/COPYING`. The header they share with user space,
+`kernel/uapi/secex_uapi.h`, is GPL-2.0 WITH Linux-syscall-note, so that a
+program under another licence may include it. Every source file says which
+in its SPDX line.
