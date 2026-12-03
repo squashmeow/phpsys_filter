@@ -63,8 +63,10 @@ new policy and start php-fpm.
 
 - x86-64 only. Tested with Linux 6.12.119 in Ubuntu 22.04 virtual machines
   and PHP 7.4.33 under php-fpm, with WordPress as the application.
-- PHP 7.4 only. Ubuntu 22.04 ships PHP 8.1, so PHP 7.4 has to be built from
-  source there.
+- PHP 7.4 only. Ubuntu 22.04 ships PHP 8.1. PHP 7.4 for it is built from
+  source, or comes as the packages `php7.4-fpm` and `php7.4-dev` from the
+  archive at https://packages.sury.org/php/. That archive was the
+  `ondrej/php` PPA before, which is frozen now.
 - A recorded policy allows what the application did during the recording
   and nothing else. What the recording did not see is refused later.
 

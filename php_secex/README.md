@@ -90,6 +90,14 @@ Then add this line to `php.ini` and restart php-fpm:
 extension=php_secex.so
 ```
 
+With PHP 7.4 from the packages `php7.4-fpm` and `php7.4-dev`, the names
+differ. The two programs are `phpize7.4` and `php-config7.4`, `make install`
+puts the file into `/usr/lib/php/20190902`, and the service is `php7.4-fpm`.
+The `extension=` line goes into `/etc/php/7.4/mods-available/php_secex.ini`,
+and `sudo phpenmod -v 7.4 -s fpm php_secex` turns it on. This was checked as
+far as building and loading `php_secex`, with the packages of the
+`ondrej/php` PPA. The runs for this release used a PHP built from source.
+
 To check the installed file, list its probes. It prints one line for each
 place a probe is at: the four names from the table above, and
 `secex:script__exit` twice, because that probe is at two places:
